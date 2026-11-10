@@ -1,0 +1,59 @@
+# AI Driver Monitoring System (DMS) Configuration
+# All durations in seconds, angles in degrees
+
+system:
+  camera_id: 0
+  frame_width: 1280
+  frame_height: 720
+  target_fps: 30
+
+calibration:
+  duration_seconds: 8.0              # 8-10 seconds initial calibration
+  target_clean_frames: 200          # Minimum valid clean samples required
+  outlier_ear_drop_percent: 25.0    # Discard EAR drops >25% below running median (blinks)
+  outlier_mar_rise_percent: 40.0    # Discard MAR rises >40% above running median (talking)
+  outlier_pose_dev_deg: 10.0        # Discard head turns >10 deg from median
+  min_face_confidence: 0.50         # Minimum landmark detection confidence
+  ear_factor: 0.72                  # Multiplied by baseline open-eye EAR
+  mar_factor: 1.95                  # Multiplied by baseline closed-mouth MAR
+
+thresholds:
+  blink_normal_max_sec: 0.40        # 100-400 ms normal blink
+  blink_prolonged_min_sec: 0.40     # 400-1500 ms prolonged blink (early fatigue)
+  blink_prolonged_max_sec: 1.50
+  microsleep_duration_sec: 1.80     # Continuous eye closure for micro-sleep alarm
+  yawn_sustain_duration_sec: 2.50   # Continuous mouth opening for verified yawn
+  yawn_attack_max_sec: 1.00         # Max opening transition phase
+  head_yaw_deg: 26.0                # Horizontal distraction deviation from neutral
+  head_pitch_down_deg: -20.0        # Downward distraction deviation from neutral
+  head_distraction_sec: 1.80        # Duration of looking away before alert
+  glance_max_sec: 1.50              # Quick mirror/scan check (ignored, not alert)
+  iris_downward_ratio_drop: 0.22    # Relative vertical iris drop indicating looking down
+  iris_gaze_sec: 1.50               # Sustained downward gaze duration
+  perclos_window_sec: 60.0          # Sliding window for PERCLOS (monotonic time)
+  perclos_fatigue_threshold: 15.0   # Percentage of eye closure in window
+
+cabin:
+  yolo_model_path: "models/yolov8n.pt"
+  seatbelt_model_path: "models/seatbelt_yolov8n.pt"
+  frame_stride: 4                   # Run YOLO every 4th frame (~7.5 FPS)
+  confidence_phone: 0.45
+  confidence_seatbelt: 0.50
+  staleness_timeout_sec: 0.50       # YOLO results expire after 500 ms
+
+fusion:
+  weights:
+    microsleep: 0.30
+    yawn: 0.15
+    head_distraction: 0.15
+    phone: 0.20
+    seatbelt: 0.10
+    perclos: 0.10
+  levels:
+    normal_max: 24.0
+    advisory_min: 25.0
+    warning_min: 55.0
+    critical_min: 80.0
+  hysteresis:
+    entry_confirm_frames: 5         # Sustained frames before escalating
+    exit_confirm_frames: 15         # Sustained normal frames before clearing alert

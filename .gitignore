@@ -33,3 +33,4 @@ logging_system/logs/
 *.sqlite
 *.sqlite3
 *.db
+
