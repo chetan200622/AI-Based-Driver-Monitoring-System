@@ -12,7 +12,7 @@ from typing import Optional, NamedTuple
 # Ensure root is in sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from modules.face_mesh import FaceLandmarksResult, MOUTH_MAR_INDICES
+from modules.face_mesh import FaceLandmarksResult, MOUTH_MAR_INDICES, are_landmarks_valid
 from core.calibrator import calculate_mar
 
 
@@ -36,18 +36,30 @@ class MouthTracker:
         self,
         yawn_sustain_sec: float = 2.50,
         yawn_attack_max_sec: float = 1.00,
-        speech_max_sec: float = 1.50
+        speech_max_sec: float = 1.50,
+        recovery_grace_sec: float = 0.0,
+        max_frame_gap_sec: Optional[float] = None
     ):
         self.yawn_sustain_sec = yawn_sustain_sec
-        self.yawn_attack_max_sec = yawn_attack_max_sec
+        self.yawn_attack_max_sec = yawn_attack_max_sec  # Reserved for future attack-phase check (currently unused)
         self.speech_max_sec = speech_max_sec
+        self.recovery_grace_sec = max(0.0, recovery_grace_sec)
+        self.max_frame_gap_sec = max_frame_gap_sec
 
         # State variables
         self.is_open: bool = False
         self.open_start_time: Optional[float] = None
+        self.recovery_start_time: Optional[float] = None
+        self.last_timestamp: Optional[float] = None
         self.yawn_alert_triggered: bool = False
         self.yawn_count: int = 0
         self.last_yawn_duration: float = 0.0
+
+    def _clear_active_opening(self) -> None:
+        self.is_open = False
+        self.open_start_time = None
+        self.recovery_start_time = None
+        self.yawn_alert_triggered = False
 
     def update(
         self,
@@ -66,12 +78,16 @@ class MouthTracker:
         Returns:
             MouthTrackingResult with current duration, state, and yawn flags.
         """
-        # If face is lost or landmarks unavailable
-        if not mesh_result.detected or mesh_result.landmarks_px is None:
-            if self.is_open:
-                self.is_open = False
-                self.open_start_time = None
-                self.yawn_alert_triggered = False
+        if self.last_timestamp is not None:
+            gap = timestamp - self.last_timestamp
+            if gap < 0.0 or (self.max_frame_gap_sec is not None and gap > self.max_frame_gap_sec):
+                self._clear_active_opening()
+        self.last_timestamp = timestamp
+
+        # If face is lost or mouth landmarks are malformed/non-finite
+        if not mesh_result.detected or not are_landmarks_valid(mesh_result.landmarks_px, MOUTH_MAR_INDICES):
+            if self.is_open or self.recovery_start_time is not None:
+                self._clear_active_opening()
 
             return MouthTrackingResult(
                 mar=0.0,
@@ -84,7 +100,19 @@ class MouthTracker:
             )
 
         px = mesh_result.landmarks_px
+        mouth_span = float(np.linalg.norm(px[MOUTH_MAR_INDICES[0]] - px[MOUTH_MAR_INDICES[4]]))
         mar = calculate_mar(px, MOUTH_MAR_INDICES)
+        if mouth_span < 1e-3 or not np.isfinite(mar):
+            self._clear_active_opening()
+            return MouthTrackingResult(
+                mar=0.0,
+                state="NOT_VISIBLE",
+                current_open_duration=0.0,
+                yawn_alert=False,
+                yawn_count=self.yawn_count,
+                last_yawn_duration=self.last_yawn_duration,
+                is_speech_movement=False
+            )
 
         open_duration = 0.0
         yawn_alert = False
@@ -93,6 +121,7 @@ class MouthTracker:
 
         if mar >= mar_threshold:
             # Mouth is above threshold (opening or yawning)
+            self.recovery_start_time = None
             if not self.is_open:
                 self.is_open = True
                 self.open_start_time = timestamp
@@ -113,8 +142,31 @@ class MouthTracker:
         else:
             # Mouth is below threshold (closed / normal)
             if self.is_open:
+                if self.recovery_grace_sec > 0.0:
+                    if self.recovery_start_time is None:
+                        self.recovery_start_time = timestamp
+                    if (timestamp - self.recovery_start_time) < self.recovery_grace_sec:
+                        open_duration = max(0.0, self.recovery_start_time - self.open_start_time)
+                        if open_duration < self.yawn_sustain_sec:
+                            state = "OPENING"
+                        else:
+                            state = "YAWNING"
+                            yawn_alert = True
+                        return MouthTrackingResult(
+                            mar=round(mar, 3),
+                            state=state,
+                            current_open_duration=round(open_duration, 2),
+                            yawn_alert=yawn_alert,
+                            yawn_count=self.yawn_count,
+                            last_yawn_duration=round(self.last_yawn_duration, 2),
+                            is_speech_movement=False
+                        )
+                    end_time = self.recovery_start_time
+                else:
+                    end_time = timestamp
+
                 # Mouth was open and has now closed
-                total_duration = timestamp - (self.open_start_time if self.open_start_time else timestamp)
+                total_duration = end_time - (self.open_start_time if self.open_start_time is not None else end_time)
 
                 if self.yawn_alert_triggered:
                     # Verified full yawn completed
@@ -123,9 +175,7 @@ class MouthTracker:
                     # Brief opening (< 1.5s): typical of speech, singing, or laughing
                     is_speech = True
 
-                self.is_open = False
-                self.open_start_time = None
-                self.yawn_alert_triggered = False
+                self._clear_active_opening()
 
             state = "NORMAL"
 
@@ -141,9 +191,8 @@ class MouthTracker:
 
     def reset(self) -> None:
         """Reset internal trackers."""
-        self.is_open = False
-        self.open_start_time = None
-        self.yawn_alert_triggered = False
+        self._clear_active_opening()
+        self.last_timestamp = None
         self.yawn_count = 0
         self.last_yawn_duration = 0.0
 
@@ -192,3 +241,4 @@ if __name__ == "__main__":
     print(f"[TEST] Yawn decay and reset verified (Last duration: {r_closed.last_yawn_duration}s) - OK")
 
     print("[TEST] MouthTracker tests passed successfully!")
+

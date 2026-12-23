@@ -35,11 +35,13 @@ class PERCLOSCalculator:
         self,
         window_seconds: float = 60.0,
         fatigue_threshold_percent: float = 15.0,
-        min_primed_seconds: float = 15.0
+        min_primed_seconds: float = 15.0,
+        max_frame_gap_sec: Optional[float] = None
     ):
         self.window_seconds = window_seconds
         self.fatigue_threshold_percent = fatigue_threshold_percent
         self.min_primed_seconds = min_primed_seconds
+        self.max_frame_gap_sec = max_frame_gap_sec
 
         # Deque storing (timestamp: float, eye_state: str, delta_t: float)
         self.history: Deque[Tuple[float, str, float]] = deque()
@@ -56,11 +58,15 @@ class PERCLOSCalculator:
         Returns:
             PERCLOSResult with current percentage and cumulative fatigue flags.
         """
-        # Calculate time delta since last sample (capped to 0.5s to handle pauses)
+        # Calculate time delta since last sample; exclude large camera stalls / backwards jumps
         if self.last_timestamp is None:
             delta_t = 0.033  # Default ~30 FPS initial delta
         else:
-            delta_t = min(0.5, max(0.0, timestamp - self.last_timestamp))
+            raw_gap = timestamp - self.last_timestamp
+            if raw_gap < 0.0 or (self.max_frame_gap_sec is not None and raw_gap > self.max_frame_gap_sec):
+                delta_t = 0.0
+            else:
+                delta_t = min(0.5, max(0.0, raw_gap))
         self.last_timestamp = timestamp
 
         # Evict samples older than window_seconds

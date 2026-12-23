@@ -1,0 +1,13 @@
+# AI-Based Driver Monitoring System (DMS) — Phase 1 & 2 Runtime Dependencies
+# Tested environment: Python 3.13.1 (64-bit Windows); compatible with Python 3.10+
+# Required local model bundle: models/face_landmarker.task (not tracked in Git)
+# Note: Phase 3-5 packages (ultralytics, pygame, streamlit) are intentionally omitted
+# until those phases are implemented.
+#
+# Sandbox note: If importing mediapipe fails with PermissionError on ~/.keras/keras.json
+# inside a restricted sandbox, set KERAS_HOME and MPLCONFIGDIR to writable temp folders.
+
+mediapipe==0.10.35
+opencv-python==4.12.0.88
+numpy==2.2.6
+PyYAML==6.0.3

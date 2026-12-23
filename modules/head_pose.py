@@ -13,8 +13,8 @@ from typing import Optional, Tuple, NamedTuple
 # Ensure root is in sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from modules.face_mesh import FaceLandmarksResult, HEAD_POSE_LANDMARK_INDICES
-from core.calibrator import MODEL_POINTS_3D, estimate_head_pose
+from modules.face_mesh import FaceLandmarksResult, HEAD_POSE_LANDMARK_INDICES, are_landmarks_valid
+from core.calibrator import MODEL_POINTS_3D, estimate_head_pose, normalize_angle_diff
 
 
 class HeadPoseResult(NamedTuple):
@@ -45,18 +45,30 @@ class HeadPoseTracker:
         pitch_down_thresh_deg: float = -20.0,
         pitch_up_thresh_deg: float = 25.0,
         glance_max_sec: float = 1.50,
-        distraction_sec: float = 1.80
+        distraction_sec: float = 1.80,
+        recovery_grace_sec: float = 0.0,
+        max_frame_gap_sec: Optional[float] = None
     ):
         self.yaw_thresh_deg = yaw_thresh_deg
         self.pitch_down_thresh_deg = pitch_down_thresh_deg
         self.pitch_up_thresh_deg = pitch_up_thresh_deg
         self.glance_max_sec = glance_max_sec
         self.distraction_sec = distraction_sec
+        self.recovery_grace_sec = max(0.0, recovery_grace_sec)
+        self.max_frame_gap_sec = max_frame_gap_sec
 
         # State variables
         self.is_looking_away: bool = False
         self.away_start_time: Optional[float] = None
+        self.recovery_start_time: Optional[float] = None
+        self.last_timestamp: Optional[float] = None
         self.last_direction: str = "FORWARD"
+
+    def _clear_active_distraction(self) -> None:
+        self.is_looking_away = False
+        self.away_start_time = None
+        self.recovery_start_time = None
+        self.last_direction = "FORWARD"
 
     def update(
         self,
@@ -79,11 +91,16 @@ class HeadPoseTracker:
         Returns:
             HeadPoseResult with Euler angles, deviations, and distraction status.
         """
-        # If face is lost or landmarks unavailable
-        if not mesh_result.detected or mesh_result.landmarks_px is None:
-            if self.is_looking_away:
-                self.is_looking_away = False
-                self.away_start_time = None
+        if self.last_timestamp is not None:
+            gap = timestamp - self.last_timestamp
+            if gap < 0.0 or (self.max_frame_gap_sec is not None and gap > self.max_frame_gap_sec):
+                self._clear_active_distraction()
+        self.last_timestamp = timestamp
+
+        # If face is lost or pose landmarks are malformed/non-finite
+        if not mesh_result.detected or not are_landmarks_valid(mesh_result.landmarks_px, HEAD_POSE_LANDMARK_INDICES):
+            if self.is_looking_away or self.recovery_start_time is not None:
+                self._clear_active_distraction()
 
             return HeadPoseResult(
                 pitch=0.0, yaw=0.0, roll=0.0,
@@ -145,10 +162,26 @@ class HeadPoseTracker:
         yaw = float(euler_angles[1, 0])
         roll = float(euler_angles[2, 0])
 
+        if not (np.isfinite(pitch) and np.isfinite(yaw) and np.isfinite(roll)):
+            self._clear_active_distraction()
+            return HeadPoseResult(
+                pitch=0.0, yaw=0.0, roll=0.0,
+                delta_pitch=0.0, delta_yaw=0.0, delta_roll=0.0,
+                direction="UNKNOWN",
+                state="NOT_VISIBLE",
+                distraction_duration=0.0,
+                distraction_alert=False,
+                is_glance=False,
+                rvec=None, tvec=None
+            )
+
         neutral_p, neutral_y, neutral_r = neutral_pose
-        delta_p = pitch - neutral_p
-        delta_y = yaw - neutral_y
-        delta_r = roll - neutral_r
+        # Normalize shortest signed angular difference across the +/-180 deg boundary.
+        # Negate pitch delta so looking DOWN is negative (< pitch_down_thresh_deg)
+        # and looking UP is positive (> pitch_up_thresh_deg) with MODEL_POINTS_3D (+Y up).
+        delta_p = -normalize_angle_diff(pitch, neutral_p)
+        delta_y = normalize_angle_diff(yaw, neutral_y)
+        delta_r = normalize_angle_diff(roll, neutral_r)
 
         # Determine gaze direction
         direction = "FORWARD"
@@ -173,6 +206,8 @@ class HeadPoseTracker:
         state = "FORWARD"
 
         if is_deviated:
+            self.recovery_start_time = None
+            self.last_direction = direction
             if not self.is_looking_away:
                 self.is_looking_away = True
                 self.away_start_time = timestamp
@@ -192,10 +227,25 @@ class HeadPoseTracker:
                 state = "DISTRACTED"
                 distraction_alert = True
         else:
-            # Head has returned to forward posture
-            self.is_looking_away = False
-            self.away_start_time = None
-            state = "FORWARD"
+            if self.is_looking_away and self.recovery_grace_sec > 0.0:
+                if self.recovery_start_time is None:
+                    self.recovery_start_time = timestamp
+                if (timestamp - self.recovery_start_time) < self.recovery_grace_sec:
+                    away_duration = max(0.0, self.recovery_start_time - self.away_start_time)
+                    direction = self.last_direction
+                    if away_duration < self.distraction_sec:
+                        state = "NATURAL_GLANCE"
+                        is_glance = True
+                    else:
+                        state = "DISTRACTED"
+                        distraction_alert = True
+                else:
+                    self._clear_active_distraction()
+                    state = "FORWARD"
+            else:
+                # Head has returned to forward posture
+                self._clear_active_distraction()
+                state = "FORWARD"
 
         return HeadPoseResult(
             pitch=round(pitch, 1),
@@ -257,8 +307,8 @@ class HeadPoseTracker:
 
     def reset(self) -> None:
         """Reset internal state."""
-        self.is_looking_away = False
-        self.away_start_time = None
+        self._clear_active_distraction()
+        self.last_timestamp = None
 
 
 if __name__ == "__main__":

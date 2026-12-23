@@ -13,13 +13,14 @@ Verifies:
 import os
 import sys
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 # Ensure root is in sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from modules.face_mesh import FaceLandmarksResult
-from modules.head_pose import HeadPoseTracker, HeadPoseResult
+from modules.head_pose import HeadPoseTracker, HeadPoseResult, normalize_angle_diff
 
 
 def make_pose_landmarks(yaw_offset_px: int = 0, pitch_offset_px: int = 0) -> np.ndarray:
@@ -89,6 +90,9 @@ class TestHeadPoseTracker(unittest.TestCase):
         self.assertEqual(res.direction, "DOWN")
         self.assertTrue(res.distraction_alert)
         self.assertEqual(res.state, "DISTRACTED")
+        # Wrapped delta must be ~ -50.7 deg, NOT unwrapped -309.3 deg
+        self.assertGreater(res.delta_pitch, -90.0)
+        self.assertLess(res.delta_pitch, -20.0)
 
     def test_return_to_forward_resets_timer(self):
         """Returning head forward resets the distraction duration and alert."""
@@ -99,6 +103,77 @@ class TestHeadPoseTracker(unittest.TestCase):
         self.assertEqual(res_fwd.state, "FORWARD")
         self.assertFalse(res_fwd.distraction_alert)
         self.assertEqual(res_fwd.distraction_duration, 0.0)
+
+    def test_normalize_angle_diff_boundaries(self):
+        """normalize_angle_diff wraps shortest signed deltas into [-180, 180)."""
+        self.assertAlmostEqual(normalize_angle_diff(-178.0, 178.0), 4.0)
+        self.assertAlmostEqual(normalize_angle_diff(178.0, -178.0), -4.0)
+        self.assertAlmostEqual(normalize_angle_diff(180.0, -180.0), 0.0)
+        self.assertAlmostEqual(normalize_angle_diff(10.0, 0.0), 10.0)
+        self.assertAlmostEqual(normalize_angle_diff(-10.0, 0.0), -10.0)
+        self.assertAlmostEqual(normalize_angle_diff(-160.0, 170.0), 30.0)
+
+    def test_pitch_wrap_positive_to_negative_no_false_alert(self):
+        """Pitch crossing +178 -> -178 deg is a 4 deg change, not -356 deg."""
+        fake_euler = np.array([[-178.0], [0.0], [0.0]], dtype=np.float64)
+        fake_decomp = (None, None, None, None, None, None, fake_euler)
+        with patch("modules.head_pose.cv2.decomposeProjectionMatrix", return_value=fake_decomp):
+            res = self.tracker.update(self.res_fwd, (178.0, 0.0, 0.0), 640, 480, 100.0)
+            res2 = self.tracker.update(self.res_fwd, (178.0, 0.0, 0.0), 640, 480, 102.5)
+
+        self.assertAlmostEqual(res.delta_pitch, -4.0, places=1)
+        self.assertEqual(res2.state, "FORWARD")
+        self.assertEqual(res2.direction, "FORWARD")
+        self.assertFalse(res2.distraction_alert)
+
+    def test_pitch_wrap_negative_to_positive_no_false_alert(self):
+        """Pitch crossing -178 -> +178 deg is a 4 deg change, not +356 deg."""
+        fake_euler = np.array([[178.0], [0.0], [0.0]], dtype=np.float64)
+        fake_decomp = (None, None, None, None, None, None, fake_euler)
+        with patch("modules.head_pose.cv2.decomposeProjectionMatrix", return_value=fake_decomp):
+            res = self.tracker.update(self.res_fwd, (-178.0, 0.0, 0.0), 640, 480, 100.0)
+            res2 = self.tracker.update(self.res_fwd, (-178.0, 0.0, 0.0), 640, 480, 102.5)
+
+        self.assertAlmostEqual(res.delta_pitch, 4.0, places=1)
+        self.assertEqual(res2.state, "FORWARD")
+        self.assertEqual(res2.direction, "FORWARD")
+        self.assertFalse(res2.distraction_alert)
+
+    def test_yaw_and_roll_wrap_across_180(self):
+        """Yaw and roll deltas normalize cleanly across +/-180 deg boundary."""
+        fake_euler_pos = np.array([[155.0], [-177.0], [179.0]], dtype=np.float64)
+        fake_decomp_pos = (None, None, None, None, None, None, fake_euler_pos)
+        with patch("modules.head_pose.cv2.decomposeProjectionMatrix", return_value=fake_decomp_pos):
+            res = self.tracker.update(self.res_fwd, (155.0, 179.0, -178.0), 640, 480, 100.0)
+
+        self.assertAlmostEqual(res.delta_yaw, 4.0, places=1)
+        self.assertAlmostEqual(res.delta_roll, -3.0, places=1)
+        self.assertEqual(res.state, "FORWARD")
+        self.assertFalse(res.distraction_alert)
+
+    def test_upward_head_movement_sign_convention(self):
+        """Moving nose upward yields positive delta_pitch and does not flag DOWN."""
+        res_up = FaceLandmarksResult(True, None, make_pose_landmarks(0, -50), None, {})
+        res = self.tracker.update(res_up, self.neutral, 640, 480, 100.0)
+
+        self.assertGreater(res.delta_pitch, 0.0)
+        self.assertEqual(res.direction, "FORWARD")
+        self.assertEqual(res.state, "FORWARD")
+        self.assertFalse(res.distraction_alert)
+
+    def test_sustained_downward_distraction_across_180_boundary(self):
+        """Genuine downward pitch crossing +180 -> -150 deg triggers DOWN DISTRACTED."""
+        fake_euler = np.array([[-150.0], [0.0], [0.0]], dtype=np.float64)
+        fake_decomp = (None, None, None, None, None, None, fake_euler)
+        with patch("modules.head_pose.cv2.decomposeProjectionMatrix", return_value=fake_decomp):
+            self.tracker.update(self.res_fwd, (170.0, 0.0, 0.0), 640, 480, 100.0)
+            res = self.tracker.update(self.res_fwd, (170.0, 0.0, 0.0), 640, 480, 102.0)
+
+        # +170 -> +180 -> -150 is +40 deg rotation -> negated to -40 deg (DOWN)
+        self.assertAlmostEqual(res.delta_pitch, -40.0, places=1)
+        self.assertEqual(res.direction, "DOWN")
+        self.assertEqual(res.state, "DISTRACTED")
+        self.assertTrue(res.distraction_alert)
 
 
 if __name__ == "__main__":

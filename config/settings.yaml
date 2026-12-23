@@ -7,28 +7,51 @@ system:
   frame_height: 720
   target_fps: 30
 
+preprocessing:
+  enabled: false                    # Provisional: disabled by default until comparative webcam benchmark proves benefit
+  low_light_threshold: 75.0         # Mean L-channel luminance (0-255) below which CLAHE activates
+  normal_light_threshold: 95.0      # Mean L-channel luminance above which CLAHE deactivates (20-pt hysteresis)
+  dark_frame_threshold: 10.0        # Below this luminance frame is flagged too dark (avoids amplifying pure noise)
+  clahe_clip_limit: 2.0             # Moderate contrast cap to avoid amplifying webcam sensor noise
+  clahe_tile_grid_size: [8, 8]      # Standard local-contrast grid balancing detail and speed
+  brightness_smoothing_alpha: 0.25  # EMA weight on newest luminance sample to prevent rapid toggling
+
 calibration:
-  duration_seconds: 8.0              # 8-10 seconds initial calibration
-  target_clean_frames: 200          # Minimum valid clean samples required
+  duration_seconds: 8.0              # Initial calibration window (good lighting / normal FPS)
+  max_duration_seconds: 20.0         # Bounded extension for low-FPS cameras (e.g. 9-10 FPS dim light)
+  target_clean_frames: 200          # Ideal valid clean samples target (informational)
   outlier_ear_drop_percent: 25.0    # Discard EAR drops >25% below running median (blinks)
   outlier_mar_rise_percent: 40.0    # Discard MAR rises >40% above running median (talking)
   outlier_pose_dev_deg: 10.0        # Discard head turns >10 deg from median
   min_face_confidence: 0.50         # Minimum landmark detection confidence
   ear_factor: 0.72                  # Multiplied by baseline open-eye EAR
   mar_factor: 1.95                  # Multiplied by baseline closed-mouth MAR
+  min_mar_threshold: 0.35           # Provisional floor preventing closed-lip MAR collapse (tune after live test)
+  min_valid_ear_baseline: 0.12      # Rejects closed-eye calibration; generous for narrow eyes
+  max_valid_ear_baseline: 0.65      # Rejects corrupted landmarks; allows wide eyes
+  min_valid_mar_baseline: 0.0       # Allows tightly closed resting lips (observed ~0.013)
+  max_valid_mar_baseline: 0.60      # Rejects talking/yawning wide open during calibration
 
 thresholds:
   blink_normal_max_sec: 0.40        # 100-400 ms normal blink
   blink_prolonged_min_sec: 0.40     # 400-1500 ms prolonged blink (early fatigue)
   blink_prolonged_max_sec: 1.50
+  prolonged_blink_alert_hold_sec: 1.50  # HUD advisory hold duration (event logged once)
   microsleep_duration_sec: 1.80     # Continuous eye closure for micro-sleep alarm
+  eye_recovery_grace_sec: 0.10      # Conservative tolerance for isolated noisy eye frames
   yawn_sustain_duration_sec: 2.50   # Continuous mouth opening for verified yawn
-  yawn_attack_max_sec: 1.00         # Max opening transition phase
+  yawn_attack_max_sec: 1.00         # Reserved for future attack-phase check (currently unused)
+  speech_max_sec: 1.50              # Brief mouth opening (< 1.5s) rejected as speech/laughter
+  mouth_recovery_grace_sec: 0.15    # Conservative tolerance for isolated noisy mouth frames
   head_yaw_deg: 26.0                # Horizontal distraction deviation from neutral
   head_pitch_down_deg: -20.0        # Downward distraction deviation from neutral
+  head_pitch_up_deg: 25.0           # Upward distraction deviation from neutral
   head_distraction_sec: 1.80        # Duration of looking away before alert
   glance_max_sec: 1.50              # Quick mirror/scan check (ignored, not alert)
-  iris_downward_ratio_drop: 0.22    # Relative vertical iris drop indicating looking down
+  head_recovery_grace_sec: 0.15     # Conservative tolerance for isolated noisy pose frames
+  max_frame_gap_sec: 0.50           # Reset active timers on camera stall / timestamp gap
+  iris_downward_ratio_drop: 0.22    # Supporting geometric fallback threshold
+  iris_blendshape_down_thresh: 0.45 # Provisional bilateral eyeLookDown avg (fwd ~0.20, down ~0.55)
   iris_gaze_sec: 1.50               # Sustained downward gaze duration
   perclos_window_sec: 60.0          # Sliding window for PERCLOS (monotonic time)
   perclos_fatigue_threshold: 15.0   # Percentage of eye closure in window
@@ -57,3 +80,4 @@ fusion:
   hysteresis:
     entry_confirm_frames: 5         # Sustained frames before escalating
     exit_confirm_frames: 15         # Sustained normal frames before clearing alert
+

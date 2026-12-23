@@ -11,6 +11,18 @@ import numpy as np
 from typing import Optional, Tuple
 
 
+def is_new_frame(timestamp: float, last_timestamp: Optional[float]) -> bool:
+    """
+    Returns True only when the capture timestamp is valid and strictly newer
+    than the last processed frame timestamp, preventing duplicate-frame work.
+    """
+    if timestamp <= 0.0:
+        return False
+    if last_timestamp is not None and timestamp <= last_timestamp:
+        return False
+    return True
+
+
 class VideoCaptureThread:
     """
     Spawns a dedicated thread continuously reading frames from the camera.
@@ -128,3 +140,4 @@ if __name__ == "__main__":
         reader.stop()
     except Exception as exc:
         print(f"[TEST] Capture test notice (e.g., if camera in use or head-less): {exc}")
+

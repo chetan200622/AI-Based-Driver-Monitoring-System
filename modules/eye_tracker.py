@@ -16,7 +16,8 @@ from typing import List, Tuple, Optional, NamedTuple
 from modules.face_mesh import (
     FaceLandmarksResult,
     LEFT_EYE_EAR_INDICES,
-    RIGHT_EYE_EAR_INDICES
+    RIGHT_EYE_EAR_INDICES,
+    are_landmarks_valid
 )
 from core.calibrator import calculate_ear
 
@@ -44,18 +45,29 @@ class EyeTracker:
         self,
         microsleep_duration_sec: float = 1.80,
         blink_normal_max_sec: float = 0.40,
-        blink_prolonged_max_sec: float = 1.50
+        blink_prolonged_max_sec: float = 1.50,
+        recovery_grace_sec: float = 0.0,
+        max_frame_gap_sec: Optional[float] = None
     ):
         self.microsleep_duration_sec = microsleep_duration_sec
         self.blink_normal_max_sec = blink_normal_max_sec
         self.blink_prolonged_max_sec = blink_prolonged_max_sec
+        self.recovery_grace_sec = max(0.0, recovery_grace_sec)
+        self.max_frame_gap_sec = max_frame_gap_sec
 
         # State tracking
         self.is_closed: bool = False
         self.closure_start_time: Optional[float] = None
+        self.recovery_start_time: Optional[float] = None
+        self.last_timestamp: Optional[float] = None
         self.last_blink_duration: float = 0.0
         self.blink_count: int = 0
         self.blink_timestamps: List[float] = []
+
+    def _clear_active_closure(self) -> None:
+        self.is_closed = False
+        self.closure_start_time = None
+        self.recovery_start_time = None
 
     def update(
         self,
@@ -74,12 +86,20 @@ class EyeTracker:
         Returns:
             EyeTrackingResult containing closure durations and alert flags.
         """
-        # If face is missing or landmark array is unavailable
-        if not mesh_result.detected or mesh_result.landmarks_px is None:
+        # Guard against camera stalls / large timestamp gaps or backwards jumps
+        if self.last_timestamp is not None:
+            gap = timestamp - self.last_timestamp
+            if gap < 0.0 or (self.max_frame_gap_sec is not None and gap > self.max_frame_gap_sec):
+                self._clear_active_closure()
+        self.last_timestamp = timestamp
+
+        # If face is missing or eye landmarks are malformed/non-finite
+        if not mesh_result.detected or not are_landmarks_valid(
+            mesh_result.landmarks_px, LEFT_EYE_EAR_INDICES + RIGHT_EYE_EAR_INDICES
+        ):
             # If eyes were closed when face was lost, do not leave closure timer running
-            if self.is_closed:
-                self.is_closed = False
-                self.closure_start_time = None
+            if self.is_closed or self.recovery_start_time is not None:
+                self._clear_active_closure()
 
             return EyeTrackingResult(
                 ear_left=0.0,
@@ -95,13 +115,23 @@ class EyeTracker:
             )
 
         px = mesh_result.landmarks_px
+        left_span = float(np.linalg.norm(px[LEFT_EYE_EAR_INDICES[0]] - px[LEFT_EYE_EAR_INDICES[3]]))
+        right_span = float(np.linalg.norm(px[RIGHT_EYE_EAR_INDICES[0]] - px[RIGHT_EYE_EAR_INDICES[3]]))
         ear_left = calculate_ear(px, LEFT_EYE_EAR_INDICES)
         ear_right = calculate_ear(px, RIGHT_EYE_EAR_INDICES)
         ear_combined = (ear_left + ear_right) / 2.0
 
-        # Eyewear / Glare sanity check: if both EARs are near zero without face closure, or landmarks flat
-        if ear_combined <= 0.01:
+        # Degenerate, non-finite, or flat-landmark sanity check (not a sunglasses classifier)
+        if (
+            left_span < 1e-3
+            or right_span < 1e-3
+            or not np.isfinite(ear_combined)
+            or ear_combined <= 0.01
+        ):
             state = "NOT_VISIBLE"
+            ear_left = 0.0 if not np.isfinite(ear_left) else ear_left
+            ear_right = 0.0 if not np.isfinite(ear_right) else ear_right
+            ear_combined = 0.0 if not np.isfinite(ear_combined) else ear_combined
         elif ear_combined < ear_threshold:
             state = "CLOSED"
         else:
@@ -111,7 +141,11 @@ class EyeTracker:
         microsleep_alert = False
         prolonged_blink_alert = False
 
-        if state == "CLOSED":
+        if state == "NOT_VISIBLE":
+            self._clear_active_closure()
+        elif state == "CLOSED":
+            # Confirmed closed frame cancels any pending noisy-recovery grace timer
+            self.recovery_start_time = None
             if not self.is_closed:
                 # Transition: OPEN -> CLOSED
                 self.is_closed = True
@@ -125,18 +159,42 @@ class EyeTracker:
 
         elif state == "OPEN":
             if self.is_closed:
+                if self.recovery_grace_sec > 0.0:
+                    if self.recovery_start_time is None:
+                        self.recovery_start_time = timestamp
+                    if (timestamp - self.recovery_start_time) < self.recovery_grace_sec:
+                        # Hold active closure state during brief unconfirmed recovery
+                        state = "CLOSED"
+                        closure_duration = max(0.0, self.recovery_start_time - self.closure_start_time)
+                        if closure_duration >= self.microsleep_duration_sec:
+                            microsleep_alert = True
+                        return EyeTrackingResult(
+                            ear_left=round(ear_left, 3),
+                            ear_right=round(ear_right, 3),
+                            ear_combined=round(ear_combined, 3),
+                            state=state,
+                            closure_duration=round(closure_duration, 2),
+                            microsleep_alert=microsleep_alert,
+                            prolonged_blink_alert=False,
+                            last_blink_duration=round(self.last_blink_duration, 3),
+                            blink_count=self.blink_count,
+                            blinks_per_minute=self._calculate_blink_rate(timestamp)
+                        )
+                    end_time = self.recovery_start_time
+                else:
+                    end_time = timestamp
+
                 # Transition: CLOSED -> OPEN (Blink completed)
-                blink_duration = timestamp - (self.closure_start_time if self.closure_start_time else timestamp)
+                blink_duration = end_time - (self.closure_start_time if self.closure_start_time is not None else end_time)
                 self.last_blink_duration = blink_duration
                 self.blink_count += 1
-                self.blink_timestamps.append(timestamp)
+                self.blink_timestamps.append(end_time)
 
                 # Check if this completed blink was unusually prolonged (early fatigue indicator)
                 if self.blink_normal_max_sec < blink_duration <= self.blink_prolonged_max_sec:
                     prolonged_blink_alert = True
 
-                self.is_closed = False
-                self.closure_start_time = None
+                self._clear_active_closure()
 
         return EyeTrackingResult(
             ear_left=round(ear_left, 3),
@@ -160,8 +218,8 @@ class EyeTracker:
 
     def reset(self) -> None:
         """Reset internal timers and counters."""
-        self.is_closed = False
-        self.closure_start_time = None
+        self._clear_active_closure()
+        self.last_timestamp = None
         self.last_blink_duration = 0.0
         self.blink_count = 0
         self.blink_timestamps.clear()
